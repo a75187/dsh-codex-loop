@@ -66,6 +66,10 @@
 
 状态以 JSON 保存在 `stateDir`（默认 `~/.dsh/codex-loop/state`），进程内只保留活动任务和最近结果。插件重载/DSH 重启会把活动任务标为 `lost`，不自动续跑。
 
+## 插件页设置
+
+在 DSH「设置 → 插件 → dsh-codex-loop 插件详情页」的设置卡片中，可以直接编辑并保存 `execution.model` 与 `review.maxRounds`，保存后即时生效。`execution.model` 留空时沿用现有 `CODEX_HOME/config.toml`；`review.maxRounds` 只能是正整数，默认值为 `3`，首次实施 `round=0` 不计入。达到上限的最后一轮后，插件只报告结论和未修复问题，不再自动协商或委派 Codex。
+
 ## 失败安全闸
 
 `codexFailed`、`failed`、`codexInterrupted`、`timedOut`、`lost`、`reviewFailed`、`reviewTimedOut`、`reviewMalformed` 和 `reviewInvalidated` 都是失败终态：
