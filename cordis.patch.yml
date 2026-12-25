@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-codex-loop
+      name: dsh-codex-loop
+      config:
+        execution:
+          model: gpt-6.2-sol

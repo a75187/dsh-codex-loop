@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex auto review loop",
+    "description": "Runs local Codex app-server coding tasks, continuously reports progress and state, then automatically performs one read-only review with the configured DSH GPT model when Codex completes its turn. Registers codex_start, codex_status, codex_cancel, and codex_review_* tools. Cancellation and timeouts stop only that task's Codex process or reviewer session and do not roll back files; by default no automatic rework is started."
+  }
+}

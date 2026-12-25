@@ -1,0 +1,1023 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import process from 'node:process'
+import { Config } from './config.js'
+import { CodexSession } from './codex-session.js'
+import { FailureGates, isFailureOutcome } from './failure-gate.js'
+import { diffFingerprints, fingerprint, fingerprintSummary } from './fingerprint.js'
+import { makeReviewTools } from './review-tools.js'
+import {
+  assistantText, atomicJson, errorText, groupBySeverity, negotiationPrompt, newId, now, plainConfig,
+  parseNegotiation, parseVerdict, publicSnapshot, reviewFollowUp, reviewOutcome,
+  selectNegotiationFindings, sleep, truncate,
+} from './util.js'
+
+export { Config }
+export const name = 'dsh-codex-loop'
+export const inject = ['agents', 'tools']
+
+const ACTIVE = new Set(['starting', 'running', 'reviewing'])
+const REVIEW_TOOL_NAMES = ['codex_review_list', 'codex_review_read', 'codex_review_search', 'codex_review_test']
+const FINAL_LABELS = {
+  passed: '复核通过',
+  changesSuggested: '闇€瑕佷慨鏀癸紙鏈嚜鍔ㄨ繑宸ワ級',
+  negotiated: '已协商（待返工）',
+  reviewUncertain: '鏃犳硶纭畾锛堟湭鑷姩杩斿伐锛',
+  reviewMalformed: '澶嶆牳鏍煎紡閿欒锛堟湭閲囦俊涓洪€氳繃锛',
+  reviewTimedOut: '复核超时',
+  reviewFailed: '复核失败',
+  reviewInvalidated: '澶嶆牳鏈熼棿鍑虹幇闈為鏈熸枃浠跺彉鏇达紝缁撹浣滃簾',
+  codexFailed: 'Codex 失败',
+  codexInterrupted: 'Codex 琚腑鏂',
+  failed: '杩愯澶辫触',
+  cancelled: '宸插彇娑',
+  timedOut: '鎵ц瓒呮椂',
+  lost: 'DSH/鎻掍欢閲嶅惎锛屽凡澶辫仈锛堜笉缁窇锛',
+}
+
+const textOutput = {
+  schema: {
+    type: 'object',
+    properties: { content: { type: 'string' } },
+    required: ['content'],
+    additionalProperties: false,
+  },
+  render(_args, value) {
+    return [{ type: 'text', text: value.content }]
+  },
+}
+
+function params(properties, required = []) {
+  return { type: 'object', properties, required, additionalProperties: false }
+}
+
+function autoExecutable(configured) {
+  if (configured.trim()) return configured.trim()
+  if (process.env.CODEX_BIN?.trim()) return process.env.CODEX_BIN.trim()
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
+    const npm = path.join(appData, 'npm', 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe')
+    if (existsSync(npm)) return npm
+  }
+  return 'codex'
+}
+
+function optionBag(provider, model, effort) {
+  const options = {}
+  if (provider) options.provider = provider
+  if (model) options.model = model
+  if (effort) options.reasoningEffort = effort
+  return options
+}
+
+function reviewPrompt(run, config) {
+  const files = run.changes.files || []
+  const changeText = files.length
+    ? files.map(file => `- ${file.kind}: ${file.path}${typeof file.size === 'number' ? ` (${file.size} bytes)` : ''}`).join('\n')
+    : '（指纹未发现源码文件变化；仍须核对任务是否确实完成）'
+  const patch = run._diff?.trim()
+    ? truncate(run._diff.trim(), config.review.maxDiffChars)
+    : '锛圕odex app-server 鏈彁渚?turn diff锛涜鐢?codex_review_read 璇诲彇涓婇潰鍒楀嚭鐨勫彉鏇存枃浠跺強鐩稿叧璋冪敤鐐癸級'
+  const limits = []
+  if (run.changes.fingerprint?.overflow) limits.push('Codex 瀹屾垚鍚庣殑宸ヤ綔鍖烘寚绾硅秴杩囨枃浠舵暟涓婇檺锛屽彉鏇存竻鍗曞彲鑳戒笉瀹屾暣銆?')
+  if (run.changes.fingerprint?.excludedCount) limits.push(`Excluded paths: ${run.changes.fingerprint.excludedCount}; the change list may be incomplete.`)
+  const testsEnabled = (config.review.testCommands || []).length > 0
+  return [
+    '浣犳槸 dsh-codex-loop 鍚姩鐨勭嫭绔?DSH GPT 澶嶆牳 Agent銆侰odex 鏄湰杞紪鐮佹墽琛岃€咃紱浣犳病鏈夋墽琛岀紪鐮佺殑鑱岃矗銆傚彧澶嶆牳瀹冨垰瀹屾垚鐨勫€欓€夋敼鍔紝涓嶄慨鏀规簮鐮併€佷笉鎻愪氦銆佷笉鎺ㄩ€併€佷笉鍚姩涓嬩竴杞?Codex銆',
+    '',
+    `runId: ${run.id}`,
+    `仓库: ${run.repo}`,
+    `鍘熷浠诲姟锛圕odex 鏀跺埌鐨勫畬鏁翠换鍔′功锛?\n<task>\n${run.task}\n</task>`,
+    '',
+    `Codex 鐨勬渶缁堝洖澶嶏紙鍙槸琚鏌ョ殑澹版槑锛屼笉鏄簨瀹為獙璇侊級:\n<codex_final>\n${truncate(run._finalMessage || '锛堟棤鏈€缁堟枃鏈級', 16000)}\n</codex_final>`,
+    '',
+    `Codex 鑷熀绾夸互鏉ョ殑婧愮爜鍊欓€夊彉鏇达紙鐢熸垚鐩綍銆佹瀯寤轰骇鐗╁拰 .git 涓嶅湪鎸囩汗鍐咃級:\n${changeText}`,
+    '',
+    `Codex turn diff:\n<diff>\n${patch}\n</diff>`,
+    '',
+    '浣犲彲浠ヤ娇鐢ㄤ笖鍙兘浣跨敤浠ヤ笅鍙澶嶆牳宸ュ叿锛涙墍鏈夎矾寰勫潎鐩稿涓婇潰浠撳簱锛',
+    '- codex_review_list({runId,path?,maxDepth?,limit?})锛氬垪鍑烘簮鐮佽矾寰勩€',
+    '- codex_review_read({runId,path,offset?,limit?})锛氳鍙栨簮鐮併€',
+    '- codex_review_search({runId,pattern,path?,extensions?,caseSensitive?,maxResults?})锛氭鍒欐悳绱㈣皟鐢ㄧ偣鍜屽疄鐜般€',
+    testsEnabled
+      ? '- codex_review_test({runId,name?})锛氫粎杩愯鎻掍欢閰嶇疆鏄庣‘鍏佽鐨勬祴璇曪紱瀹冧細鎶ュ憡鐪熷疄閫€鍑虹爜鍜屾埅鏂緭鍑恒€?'
+      : '- 褰撳墠娌℃湁閰嶇疆鍏佽杩愯鐨勬祴璇曪紝涓嶈鍋囪杩愯浜嗘祴璇曪紱鍦?limitations 涓鏄庝粎闈欐€佸鏍搞€',
+    '娴嬭瘯鍙厑璁稿湪閰嶇疆鐨勬瀯寤虹洰褰曚骇鐢熷壇浣滅敤锛涜嫢娴嬭瘯鏀瑰姩浜嗘簮鐮佹垨浠讳綍闈為鏈熸枃浠讹紝鎻掍欢浼氫綔搴熸暣涓鏍搞€備笉瑕佽瘯鍥惧啓鍏ャ€佷慨鏀广€佸垹闄ゆ枃浠讹紝涔熶笉瑕佽皟鐢ㄥ叾浠栧伐鍏枫€',
+    '',
+    '澶嶆牳瑕佹眰锛',
+    '1. 浠?task 涓洪獙鏀舵爣鍑嗭紝妫€鏌ュ€欓€?diff 鍜屽繀瑕佺殑鐩稿叧鏂囦欢/璋冪敤閾撅紱涓嶈兘鍙俊 Codex 鐨勬渶缁堝洖澶嶃€',
+    '2. 姣忔潯 finding 搴旇惤鍒板叿浣撴枃浠躲€佽銆佽涓哄拰璇佹嵁锛屽苟缁欏嚭 severity锛',
+    '   - p0锛堥樆鏂級锛氬姛鑳芥棤娉曞伐浣溿€佹暟鎹崯鍧忔垨涓㈠け銆佸畨鍏ㄦ紡娲炪€佸穿婧冦€佹瀯寤烘垨娴嬭瘯澶辫触銆',
+    '   - p1锛堥噸瑕侊級锛氬亸绂婚渶姹傘€佹槑鏄?bug銆侀仐婕忛獙鏀堕」锛屾垨褰卞搷姝ｇ‘鎬с€佸仴澹€с€',
+    '   - p2锛堝缓璁級锛氫唬鐮侀鏍笺€佸懡鍚嶃€佸彲璇绘€с€侀潪闃绘柇鐨勬€ц兘浼樺寲绛夈€',
+    '   姣忔潯 finding 閮借缁欏嚭甯冨皵鍊?severityUncertain锛堥粯璁?false锛夛紱涓ラ噸搴︽嬁涓嶅噯鏃惰涓?true锛屽苟鍦?severity 涓粰鍑烘渶鍙兘鐨勫垎绾э紝浜ょ粰涓讳唬鐞嗗悜鐢ㄦ埛纭銆',
+    '3. verdict=pass 琛ㄧず娌℃湁闇€瑕佷慨鏀圭殑閲嶈闂锛屽彲浠ユ湁 p2 寤鸿锛沶eeds_changes 琛ㄧず鍙戠幇闇€瑕佷慨鏀圭殑 p0/p1 闂锛涙暣浣撶粨璁鸿瘉鎹笉瓒炽€佹棤娉曡闂垨娌℃湁璺戝叧閿獙璇佹椂鐢?uncertain锛屼笉瑕佺寽娴嬮€氳繃銆',
+    '4. 杩欎笉鏄姹備唬鐮佸叏浠撳簱瀹岀編銆傝寖鍥撮檺浜庢湰娆′换鍔″拰鏈鏀瑰姩寮曞叆鐨勫洖褰掋€',
+    '5. 浣犵殑缁撹鏄氦缁?Codex 鐙珛鍒ゆ柇鐨勫弬鑰冩剰瑙侊紝涓嶆槸鏁存敼鍛戒护銆傛瘡鏉?finding 鐨?issue 鐢ㄥ瑙備腑鎬х殑鍙ｅ惢闄堣堪銆岃瀵熷埌鐨勮涓?+ 璇佹嵁 + 涓庝换鍔＄殑宸紓銆嶏紝涓嶈鍐欐垚鍛戒护鎴栨暣鏀瑰鏂癸紝閬垮厤銆屽繀椤?/ 搴斿綋 / 闇€瑕?/ 寤鸿銆嶈繖绫昏姹傚浣曚慨鏀圭殑鎺緸锛涢棶棰樻槸鍚﹀睘瀹炪€佸浣曚慨澶嶏紝鐣欑粰 Codex 鑷鍒ゆ柇銆俿ummary 鍚屾牱淇濇寔涓€ч檲杩帮紝涓嶄笅杈炬暣鏀硅姹傘€',
+    '6. 鏈€缁堝洖澶嶅繀椤荤粰鍑轰竴涓?JSON 浠ｇ爜鍧楋紝涓旈敭绗﹀悎涓嬪垪缁撴瀯锛泂ummary 鐢ㄤ腑鏂囥€',
+    '```json',
+    '{"verdict":"pass|needs_changes|uncertain","summary":"缁撹鎽樿","findings":[{"severity":"p0|p1|p2","severityUncertain":false,"path":"鐩稿璺緞","line":123,"issue":"闂涓庤瘉鎹?}],"tests":[{"name":"宸茶繍琛屾垨寤鸿鐨勬祴璇曞悕","result":"pass|fail|not_run","detail":"瀹為檯缁撴灉鎴栨湭杩愯鍘熷洜"}],"limitations":["鏈鐩栬寖鍥存垨涓嶇‘瀹氭€?]}',
+    '```',
+    '',
+    ...(limits.length ? [`鎸囩汗闄愬埗锛堥渶瑕佸啓鍏?limitations锛? ${limits.join(' ')}`] : []),
+    '鎻掍欢鍙嚜鍔ㄥ鏍镐竴娆★紱needs_changes 涓嬬殑 p0/p1 鍙綔涓哄弬鑰冧氦缁?Codex 鍙鍗忓晢锛屼笉浼氳嚜鍔ㄨ繑宸ャ€',
+  ].join('\n')
+}
+
+class CodexLoopService {
+  constructor(ctx, config) {
+    this.ctx = ctx
+    this.config = config
+    this.runs = new Map()
+    this.shuttingDown = false
+    this.executable = autoExecutable(config.codexExecutable || '')
+    this.stateDir = path.resolve((config.stateDir || '').trim() || path.join(os.homedir(), '.dsh', 'codex-loop', 'state'))
+    this.failureGates = new FailureGates({
+      stateDir: this.stateDir,
+      authorizationMarker: config.failureGate?.authorizationMarker,
+    })
+    this.ready = this.#load()
+  }
+
+  async #load() {
+    await fs.mkdir(this.stateDir, { recursive: true })
+    await this.failureGates.ready
+    let names = []
+    try {
+      names = (await fs.readdir(this.stateDir)).filter(name => /^codex-[0-9a-f-]+\.json$/i.test(name))
+    } catch {
+      return
+    }
+    names.sort()
+    for (const name of names) {
+      try {
+        const saved = JSON.parse(await fs.readFile(path.join(this.stateDir, name), 'utf8'))
+        if (!saved?.runId || this.runs.has(saved.runId)) continue
+        const wasActive = ACTIVE.has(saved.status)
+        const run = {
+          ...saved,
+          id: saved.runId,
+          status: wasActive ? 'lost' : saved.status,
+          phase: wasActive ? 'lost' : saved.phase,
+          updatedAt: wasActive ? now() : saved.updatedAt,
+          error: wasActive ? { code: 'DSH_RESTARTED', message: '鎻掍欢鍚姩鏃跺彂鐜颁笂娆¤繍琛屾湭缁堢粨锛涘彧淇濈暀鐘舵€侊紝涓嶈嚜鍔ㄦ仮澶嶈繘绋嬨€佷細璇濇垨澶嶆牳銆?' } : saved.error,
+          finalized: true,
+          _persistedOnly: true,
+          _done: Promise.resolve(),
+        }
+        if (wasActive) {
+          run.result = {
+            outcome: 'lost',
+            label: FINAL_LABELS.lost,
+            message: 'DSH 鎴栨彃浠跺湪杩愯涓€€鍑?閲嶈浇锛涗笉缁窇銆佷笉澶嶇敤鏃?PID 鎴?GPT 澶嶆牳浼氳瘽銆',
+            codexCompleted: Boolean(saved.codexCompleted),
+            verdict: saved.review?.verdict || null,
+          }
+        }
+        this.runs.set(run.id, run)
+        if (wasActive) {
+          await atomicJson(path.join(this.stateDir, `${run.id}.json`), this.#persisted(run))
+          this.failureGates.arm({
+            sessionId: run.originSessionId,
+            runId: run.id,
+            status: 'lost',
+            reason: 'DSH 鎴栨彃浠跺湪杩愯涓€€鍑?閲嶈浇锛涚姸鎬佷笉鍐嶈嚜鍔ㄧ画璺戙€',
+          })
+        }
+      } catch {
+        // A corrupt individual record is ignored; it never blocks plugin startup.
+      }
+    }
+  }
+
+  #persisted(run) {
+    return {
+      version: 1,
+      ...publicSnapshot(run),
+      // Internal metadata for restoring the failure gate after a reload. Public
+      // snapshots are rebuilt by publicSnapshot(), so this is not echoed to tools.
+      originSessionId: run._originAgent?.id || run.originSessionId || null,
+      codexCompleted: run.codexCompleted || false,
+    }
+  }
+
+  #saveNow(run) {
+    const snapshot = this.#persisted(run)
+    const previous = run._saveChain || Promise.resolve()
+    run._saveChain = previous.catch(() => {}).then(() => atomicJson(path.join(this.stateDir, `${run.id}.json`), snapshot)).catch(error => {
+      run._persistError = { at: now(), message: errorText(error) }
+    })
+    return run._saveChain
+  }
+
+  #touch(run) {
+    run.updatedAt = now()
+    if (run._saveTimer) return
+    run._saveTimer = setTimeout(() => {
+      run._saveTimer = null
+      void this.#saveNow(run)
+    }, 300)
+    run._saveTimer.unref?.()
+  }
+
+  #timer(run, fn, ms) {
+    const handle = setTimeout(() => {
+      run._timers.delete(handle)
+      fn()
+    }, Math.max(1, ms))
+    handle.unref?.()
+    run._timers.add(handle)
+    return handle
+  }
+
+  #clearTimer(run, handle) {
+    if (handle) {
+      clearTimeout(handle)
+      run._timers.delete(handle)
+    }
+  }
+
+  #clearAllTimers(run) {
+    for (const handle of run._timers) clearTimeout(handle)
+    run._timers.clear()
+    if (run._saveTimer) clearTimeout(run._saveTimer)
+    run._saveTimer = null
+  }
+
+  #makeRun({ repo, task, title, model, effort, origin, round }) {
+    const initialReview = {
+      status: 'notStarted',
+      startedAt: null,
+      completedAt: null,
+      configured: { provider: this.config.review.provider, model: this.config.review.model, reasoningEffort: this.config.review.reasoningEffort },
+      verdict: null,
+      summary: null,
+      findings: [],
+      tests: [],
+      limitations: [],
+    }
+    return {
+      id: newId('codex'),
+      title,
+      repo,
+      task,
+      round: Number.isInteger(round) && round >= 0 ? round : 0,
+      maxRounds: this.config.review.maxRounds,
+      status: 'starting',
+      phase: 'codex',
+      createdAt: now(),
+      updatedAt: now(),
+      originSessionId: origin?.id || null,
+      _originAgent: origin || null,
+      codex: {
+        executable: this.executable,
+        requestedModel: model || null,
+        requestedEffort: effort || null,
+        threadId: null,
+        turnId: null,
+        model: null,
+        provider: null,
+        terminal: null,
+      },
+      progress: {
+        eventCount: 0,
+        lastEventAt: null,
+        lastActivity: '宸插垱寤鸿繍琛岋紝鍑嗗閲囬泦鍩虹嚎',
+        threadStatus: null,
+        plan: [],
+        assistant: '',
+        streamingTail: '',
+        recentItems: [],
+        tokenUsage: null,
+        warnings: [],
+      },
+      changes: { status: 'notCaptured', count: 0, files: [], fingerprint: null, limitations: [] },
+      review: initialReview,
+      result: null,
+      error: null,
+      notification: { status: 'pending', at: null },
+      codexCompleted: false,
+      finalized: false,
+      _doneResolve: null,
+      _timers: new Set(),
+      _baseline: null,
+      _reviewBaseline: null,
+      _diff: '',
+      _finalMessage: '',
+      _stopRequested: null,
+      _session: null,
+      _reviewScope: null,
+      _cancelNegotiation: null,
+    }
+  }
+
+  #active() {
+    return [...this.runs.values()].filter(run => ACTIVE.has(run.status) && !run.finalized)
+  }
+
+  sameRepo(a, b) {
+    if (process.platform === 'win32') return a.toLowerCase() === b.toLowerCase()
+    return a === b
+  }
+
+  #progress(run, payload) {
+    if (run.finalized) return
+    const progress = run.progress
+    progress.eventCount++
+    progress.lastEventAt = now()
+    const kind = payload.kind
+    if (kind === 'plan') {
+      progress.plan = Array.isArray(payload.plan) ? payload.plan : []
+      progress.lastActivity = 'Codex 鏇存柊浜嗚鍒?'
+    } else if (kind === 'item') {
+      const item = payload.item
+      const index = progress.recentItems.findIndex(existing => existing.id === item.id)
+      if (index >= 0) progress.recentItems[index] = { ...progress.recentItems[index], ...item, lifecycle: payload.lifecycle }
+      else progress.recentItems.push({ ...item, lifecycle: payload.lifecycle })
+      if (progress.recentItems.length > 30) progress.recentItems.splice(0, progress.recentItems.length - 30)
+      if (item.type === 'agentMessage' && typeof item.text === 'string') {
+        progress.assistant = truncate(item.text, this.config.progress.maxMessageChars)
+        if (payload.lifecycle === 'completed') progress.streamingTail = ''
+        progress.lastActivity = 'Codex 杈撳嚭浜嗘枃瀛?'
+      } else if (item.type === 'commandExecution') progress.lastActivity = `命令 ${item.status || payload.lifecycle}: ${truncate(item.command || '', 160)}`
+      else if (item.type === 'fileChange') progress.lastActivity = `文件变更 ${item.status || payload.lifecycle}`
+      else if (item.type === 'reasoning') progress.lastActivity = 'Codex 正在推理'
+      else progress.lastActivity = `${item.type} ${payload.lifecycle}`
+    } else if (kind === 'tokenUsage') {
+      progress.tokenUsage = payload.tokenUsage
+      progress.lastActivity = 'Codex 鎶ュ憡浜?token 鐢ㄩ噺'
+    } else if (kind === 'threadStatus') {
+      progress.threadStatus = payload.status
+      progress.lastActivity = `绾跨▼鐘舵€?${payload.status?.type || 'unknown'}`
+    } else if (kind === 'turn') {
+      run.codex.turnId = payload.turnId || run.codex.turnId
+      progress.lastActivity = `turn ${payload.status}`
+    } else if (kind === 'diff') {
+      progress.lastActivity = `Codex diff updated: ${payload.chars} chars`
+    } else if (kind === 'thread') {
+      run.codex.threadId = payload.threadId || run.codex.threadId
+      progress.lastActivity = 'Codex 宸插垱寤轰复鏃剁嚎绋?'
+    } else if (kind === 'warning' || kind === 'error') {
+      progress.warnings.push({ at: now(), kind, message: truncate(String(payload.message || ''), 2000) })
+      if (progress.warnings.length > 12) progress.warnings.shift()
+      progress.lastActivity = `${kind}: ${truncate(String(payload.message || ''), 200)}`
+    } else {
+      progress.lastActivity = kind
+    }
+    this.#touch(run)
+  }
+
+  async start(input, origin) {
+    await this.ready
+    if (this.shuttingDown) throw new Error('dsh-codex-loop 姝ｅ湪鍗歌浇锛屼笉鑳藉惎鍔ㄦ柊鐨?Codex 浠诲姟')
+    const rawRepo = String(input?.repo || '').trim()
+    const task = String(input?.task || '').trim()
+    if (!rawRepo || !task) throw new Error('repo 鍜?task 蹇呭～')
+    if (task.length > this.config.execution.maxTaskChars) throw new Error(`浠诲姟涔?${task.length} 瀛楃锛岃秴杩?execution.maxTaskChars=${this.config.execution.maxTaskChars}`)
+    const candidateRepo = path.resolve(rawRepo)
+    const stat = await fs.stat(candidateRepo)
+    if (!stat.isDirectory()) throw new Error(`repo 涓嶆槸鐩綍: ${candidateRepo}`)
+    const repo = await fs.realpath(candidateRepo)
+    const title = truncate(String(input?.title || task.split(/\r?\n/)[0]).trim() || 'Codex 编码任务', 120)
+    const configuredModel = String(this.config.execution.model || '').trim()
+    const model = input?.model ? String(input.model).trim() : configuredModel
+    const effort = input?.effort ? String(input.effort).trim() : ''
+
+    const sameRepo = this.#active().filter(run => this.sameRepo(run.repo, repo))
+    for (const old of sameRepo) await this.requestStop(old, 'replaced')
+    for (const old of sameRepo) {
+      await Promise.race([old._done, sleep(this.config.execution.interruptGraceMs + 2000)])
+      if (!old.finalized) this.#forceStop(old, 'replaced')
+    }
+    if (this.#active().length >= this.config.maxConcurrentRuns) {
+      throw new Error(`宸茶揪鍒?maxConcurrentRuns=${this.config.maxConcurrentRuns}锛涘厛鍙栨秷鏃т换鍔℃垨绛夊叾瀹屾垚`)
+    }
+    const run = this.#makeRun({ repo, task, title, model, effort, origin, round: input.round })
+    run._done = new Promise(resolve => { run._doneResolve = resolve })
+    this.runs.set(run.id, run)
+    await this.#saveNow(run)
+    void this.#launch(run).catch(error => {
+      if (!run.finalized) this.#finalize(run, run.phase === 'review' ? 'reviewFailed' : 'failed', { error: errorText(error) })
+    })
+    return publicSnapshot(run)
+  }
+
+  async #launch(run) {
+    this.#progress(run, { kind: 'baseline', detail: 'capturing pre-Codex workspace fingerprint' })
+    const baseline = await fingerprint(run.repo, {
+      allowedSideEffectPaths: this.config.review.allowedSideEffectPaths,
+      maxFiles: this.config.review.maxFingerprintFiles,
+      maxHashFileBytes: this.config.review.maxHashFileBytes,
+    })
+    run._baseline = baseline
+    this.#progress(run, { kind: 'baseline', detail: `captured ${baseline.files.size} files` })
+    if (run.finalized || run._stopRequested) return
+    const session = new CodexSession({
+      executable: this.executable,
+      repo: run.repo,
+      model: run.codex.requestedModel,
+      effort: run.codex.requestedEffort,
+    }, {
+      progress: payload => this.#progress(run, payload),
+      delta: delta => {
+        if (run.finalized) return
+        run.progress.streamingTail = truncate(`${run.progress.streamingTail}${delta}`, Math.min(this.config.progress.maxMessageChars, 4000))
+        run.updatedAt = now()
+      },
+    })
+    run._session = session
+    session.on('thread', info => {
+      run.codex.threadId = info.threadId
+      run.codex.model = info.model
+      run.codex.provider = info.provider
+      run.codex.effort = run.codex.requestedEffort || run.codex.effort || null
+      this.#progress(run, { kind: 'thread', threadId: info.threadId })
+    })
+    session.on('failure', error => {
+      if (run.finalized) return
+      if (run._stopRequested) this.#forceStop(run, run._stopRequested.kind, run._stopRequested.reason)
+      else this.#finalize(run, 'failed', { error: errorText(error) })
+    })
+    session.on('terminal', terminal => {
+      void this.#handleTerminal(run, terminal).catch(error => {
+        if (!run.finalized) this.#finalize(run, 'reviewFailed', { error: errorText(error) })
+      })
+    })
+    await session.start(run.task)
+    run._finalMessage = session.finalMessage
+    if (run._stopRequested) {
+      await this.requestStop(run, run._stopRequested.kind, run._stopRequested.reason)
+    }
+    if (run.finalized || run._stopRequested) return
+    run.status = 'running'
+    run.phase = 'codex'
+    this.#progress(run, { kind: 'turn', status: 'inProgress', turnId: session.turnId })
+    await this.#saveNow(run)
+    run._executionTimer = this.#timer(run, () => {
+      void this.requestStop(run, 'executionTimeout', `超过 execution.timeoutMs=${this.config.execution.timeoutMs}`)
+    }, this.config.execution.timeoutMs)
+  }
+
+  async #handleTerminal(run, terminal) {
+    if (run.finalized) return
+    this.#clearTimer(run, run._executionTimer)
+    run._finalMessage = run._session?.finalMessage || run._finalMessage
+    run._diff = run._session?.diff || run._diff
+    run.codex.terminal = {
+      status: terminal.status,
+      turnId: terminal.turnId,
+      error: terminal.error,
+      startedAt: terminal.startedAt,
+      completedAt: terminal.completedAt,
+      durationMs: terminal.durationMs,
+    }
+    run.progress.lastActivity = `Codex turn ${terminal.status}`
+    this.#touch(run)
+    if (run._stopRequested) {
+      const status = run._stopRequested.kind === 'executionTimeout' ? 'timedOut' : 'cancelled'
+      this.#finalize(run, status, { error: run._stopRequested.reason })
+      return
+    }
+    if (terminal.status !== 'completed') {
+      this.#finalize(run, terminal.status === 'interrupted' ? 'codexInterrupted' : 'codexFailed', {
+        error: terminal.error ? `${terminal.error.message}${terminal.error.additionalDetails ? ` (${terminal.error.additionalDetails})` : ''}` : `Codex turn ${terminal.status}`,
+      })
+      return
+    }
+    run.codexCompleted = true
+    run.status = 'reviewing'
+    run.phase = 'preparingReview'
+    run.progress.lastActivity = 'Codex 姝ｅ父鍐欏畬 turn锛屾鍦ㄥ浐瀹氬€欓€変笌澶嶆牳鍩虹嚎'
+    await this.#saveNow(run)
+    await run._session?.close(this.config.execution.interruptGraceMs)
+    if (run.finalized) return
+    if (run._stopRequested) {
+      const status = run._stopRequested.kind === 'executionTimeout' ? 'timedOut' : 'cancelled'
+      this.#finalize(run, status, { error: run._stopRequested.reason })
+      return
+    }
+    await this.#beginReview(run)
+  }
+
+  async #beginReview(run) {
+    run.phase = 'freezingCandidate'
+    run.review.status = 'capturingCandidate'
+    run.review.startedAt = now()
+    this.#touch(run)
+    const after = await fingerprint(run.repo, {
+      allowedSideEffectPaths: this.config.review.allowedSideEffectPaths,
+      maxFiles: this.config.review.maxFingerprintFiles,
+      maxHashFileBytes: this.config.review.maxHashFileBytes,
+    })
+    const changeFiles = diffFingerprints(run._baseline, after)
+    run._reviewBaseline = after
+    run.changes = {
+      status: after.overflow ? 'capturedWithOverflow' : 'captured',
+      count: changeFiles.length,
+      files: changeFiles.slice(0, 2000),
+      filesTruncated: changeFiles.length > 2000,
+      fingerprint: fingerprintSummary(after, changeFiles),
+      limitations: [
+        ...(after.overflow ? [`工作区文件数超过 ${this.config.review.maxFingerprintFiles}，指纹不完整`] : []),
+        ...(after.excludedCount ? [`${after.excludedCount} excluded paths were not fingerprinted`] : []),
+      ],
+    }
+    if (run.finalized) return
+    if (run._stopRequested) {
+      const status = run._stopRequested.kind === 'executionTimeout' ? 'timedOut' : 'cancelled'
+      this.#finalize(run, status, { error: run._stopRequested.reason })
+      return
+    }
+    run.phase = 'review'
+    run.status = 'reviewing'
+    run.review.status = 'startingAgent'
+    run.review.candidateFingerprint = run.changes.fingerprint
+    this.#touch(run)
+    let scope
+    let restrictionDisposer
+    let parsed
+    let reviewerText = ''
+    try {
+      scope = await this.ctx.agents.create({
+        sessionId: `codex-loop-review-${run.id}-${randomUUID().slice(0, 8)}`,
+        meta: { cwd: run.repo, agentPreset: 'standard' },
+        agentOptions: optionBag(this.config.review.provider, this.config.review.model, this.config.review.reasoningEffort),
+      })
+      run._reviewScope = scope
+      if (run.finalized) return
+      if (run._stopRequested) {
+        const status = run._stopRequested.kind === 'executionTimeout' ? 'timedOut' : 'cancelled'
+        this.#finalize(run, status, { error: run._stopRequested.reason })
+        return
+      }
+      // Hard capability boundary: reviewer sees only the four plugin read/test tools.
+      restrictionDisposer = scope.agent.ctx.tools.restrict({ allow: REVIEW_TOOL_NAMES })
+      run.review.status = 'reviewing'
+      this.#progress(run, { kind: 'review', detail: `鐙珛 DSH Agent 寮€濮嬪鏍?${this.config.review.provider}/${this.config.review.model}` })
+      const prompt = reviewPrompt(run, this.config)
+      scope.agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: prompt }],
+      })
+      // followup only schedules the wake-up. Give the driver a chance to leave
+      // idle before observing whenIdle(), otherwise an idle agent resolves it
+      // before the queued review turn has started.
+      await sleep(Math.min(100, Math.max(10, this.config.review.timeoutMs)))
+      let reviewTimedOut = false
+      run._reviewTimer = this.#timer(run, () => {
+        reviewTimedOut = true
+        run.review.timedOut = true
+        try { scope.agent.cancel({ kind: 'user' }) } catch (error) { run.review.cancelError = errorText(error) }
+      }, this.config.review.timeoutMs)
+      await scope.agent.whenIdle()
+      this.#clearTimer(run, run._reviewTimer)
+      reviewerText = assistantText(scope.agent)
+      if (run._stopRequested) {
+        run.review.status = 'cancelled'
+        const status = run._stopRequested.kind === 'executionTimeout' ? 'timedOut' : 'cancelled'
+        this.#finalize(run, status, { error: run._stopRequested.reason })
+        return
+      }
+      parsed = parseVerdict(reviewerText)
+      if (reviewTimedOut) {
+        run.review.status = 'timedOut'
+        run.review.rawOutput = truncate(reviewerText, this.config.review.maxResultChars)
+        this.#finalize(run, 'reviewTimedOut', { error: `review.timeoutMs=${this.config.review.timeoutMs}` })
+        return
+      }
+      if (restrictionDisposer) restrictionDisposer()
+      restrictionDisposer = null
+      await scope.dispose()
+      run._reviewScope = null
+      scope = null
+
+      let afterReview
+      try {
+        afterReview = await fingerprint(run.repo, {
+          allowedSideEffectPaths: this.config.review.allowedSideEffectPaths,
+          maxFiles: this.config.review.maxFingerprintFiles,
+          maxHashFileBytes: this.config.review.maxHashFileBytes,
+        })
+        const unexpected = diffFingerprints(run._reviewBaseline, afterReview)
+        run.review.reviewFingerprint = fingerprintSummary(afterReview, unexpected)
+        run.review.unexpectedChanges = unexpected.slice(0, 2000)
+        run.review.unexpectedChangesTruncated = unexpected.length > 2000
+        if (unexpected.length) {
+          run.review.status = 'invalidated'
+          run.review.verdict = null
+          run.review.summary = `Detected ${unexpected.length} unexpected non-artifact workspace changes during review; the old verdict is invalidated.`
+          run.review.rawOutput = truncate(reviewerText, this.config.review.maxResultChars)
+          this.#finalize(run, 'reviewInvalidated', { error: null })
+          return
+        }
+      } catch (error) {
+        run.review.status = 'failed'
+        run.review.summary = '澶嶆牳鍚庢棤娉曞啀娆￠噰闆嗗伐浣滃尯鎸囩汗锛屼笉鑳界‘璁ゆ祴璇曞壇浣滅敤杈圭晫銆?'
+        run.review.rawOutput = truncate(reviewerText, this.config.review.maxResultChars)
+        this.#finalize(run, 'reviewFailed', { error: errorText(error) })
+        return
+      }
+      run.review.completedAt = now()
+      run.review.rawOutput = truncate(reviewerText, this.config.review.maxResultChars)
+      run.review.verdict = parsed.verdict
+      run.review.summary = parsed.summary
+      run.review.findings = parsed.findings
+      run.review.tests = parsed.tests
+      run.review.limitations = parsed.limitations
+      run.review.status = parsed.verdict
+      const entries = run.round < run.maxRounds
+        ? selectNegotiationFindings(parsed.verdict, parsed.findings, this.config.review.negotiation) : []
+      if (entries.length && !run.finalized && !run._stopRequested) {
+        const negotiation = await this.#negotiate(run, entries)
+        if (run.finalized) return
+        if (!run._stopRequested) run.negotiation = negotiation
+      }
+      if (run.finalized) return
+      if (run._stopRequested) {
+        this.#forceStop(run, run._stopRequested.kind, run._stopRequested.reason)
+        return
+      }
+      this.#finalize(run, reviewOutcome(parsed.verdict, run.negotiation))
+    } finally {
+      this.#clearTimer(run, run._reviewTimer)
+      try { restrictionDisposer?.() } catch {}
+      if (scope) {
+        try { await scope.dispose() } catch {}
+      }
+      run._reviewScope = null
+    }
+  }
+
+  async #negotiate(run, entries) {
+    const { timeoutMs, model } = this.config.review.negotiation
+    const startedAt = now()
+    const empty = { agreed: [], disagreed: [], newFindings: [] }
+    run.phase = 'negotiation'
+    run.negotiation = { status: 'running', startedAt, ...empty }
+    run.progress.lastActivity = 'Codex 姝ｅ湪鍙鍗忓晢澶嶆牳鎰忚'
+    this.#touch(run)
+    let session
+    let timer
+    let terminal
+    let result
+    try {
+      const prompt = negotiationPrompt(run, this.config, entries)
+      session = new CodexSession({
+        executable: this.executable,
+        repo: run.repo,
+        model: model.trim() || this.config.execution.model.trim(),
+        sandbox: 'read-only',
+      }, { progress: () => {}, delta: () => {} })
+      terminal = await new Promise((resolve, reject) => {
+        run._cancelNegotiation = reason => reject(new Error(reason))
+        timer = this.#timer(run, () => {
+          reject(new Error(`协商超时：review.negotiation.timeoutMs=${timeoutMs}`))
+        }, timeoutMs)
+        session.once('terminal', resolve)
+        session.once('failure', reject)
+        session.start(prompt).catch(reject)
+      })
+      if (terminal.status !== 'completed') {
+        throw new Error(`鍗忓晢 Codex turn ${terminal.status}${terminal.error?.message ? `锛?{terminal.error.message}` : ''}`)
+      }
+      result = parseNegotiation(session.finalMessage, entries)
+    } catch (error) {
+      result = { status: 'failed', error: error instanceof Error ? error.message : String(error), ...empty }
+    } finally {
+      this.#clearTimer(run, timer)
+      run._cancelNegotiation = null
+      if (terminal) void session.close(this.config.execution.interruptGraceMs).catch(() => {})
+      else session?.hardKill()
+    }
+    return { ...result, startedAt, completedAt: now() }
+  }
+
+  async requestStop(runOrId, kind = 'user', reason = '用户要求取消') {
+    await this.ready
+    const run = typeof runOrId === 'string' ? this.runs.get(runOrId) : runOrId
+    if (!run) throw new Error('鎵句笉鍒拌 runId')
+    if (run.finalized || !ACTIVE.has(run.status)) return publicSnapshot(run)
+    if (!run._stopRequested) run._stopRequested = { kind, reason, at: now() }
+    run.progress.lastActivity = `鏀跺埌鍋滄璇锋眰: ${kind} 鈥?${reason}`
+    this.#touch(run)
+    if (run.status === 'running' && run._session && run.codex.turnId) {
+      try { await run._session.interrupt() }
+      catch (error) { run.error = { code: 'INTERRUPT_REQUEST_FAILED', message: errorText(error) } }
+    }
+    if (run.status === 'reviewing' && run._reviewScope?.agent) {
+      run.review.status = run.review.status === 'reviewing' ? 'cancelling' : run.review.status
+      try { run._reviewScope.agent.cancel({ kind: 'user' }) }
+      catch (error) { run.review.cancelError = errorText(error) }
+    }
+    run._cancelNegotiation?.(run._stopRequested.reason)
+    if (!run._stopTimer && !run.finalized) {
+      run._stopTimer = this.#timer(run, () => {
+        if (!run.finalized) this.#forceStop(run, run._stopRequested?.kind || kind, run._stopRequested?.reason || reason)
+      }, this.config.execution.interruptGraceMs + 1500)
+    }
+    return publicSnapshot(run)
+  }
+
+  #forceStop(run, kind, reason) {
+    if (run.finalized) return
+    if (kind === 'pluginUnloaded') {
+      this.#finalize(run, 'lost', { error: reason })
+      return
+    }
+    if (kind === 'executionTimeout') {
+      this.#finalize(run, 'timedOut', { error: reason })
+      return
+    }
+    this.#finalize(run, 'cancelled', { error: reason })
+  }
+
+  #finalize(run, status, info = {}) {
+    if (run.finalized) return
+    run.finalized = true
+    run.status = status
+    run.phase = 'terminal'
+    run.updatedAt = now()
+    run.error = info.error ? { message: String(info.error) } : null
+    if (run.negotiation?.status === 'running') {
+      const reason = run.error?.message || '杩愯宸茬粓缁擄紝鍋滄鍙鍗忓晢銆?'
+      run._cancelNegotiation?.(reason)
+      run.negotiation = { ...run.negotiation, status: 'cancelled', error: reason, completedAt: run.updatedAt }
+    }
+    const verdict = run.review?.verdict || null
+    const findings = run.review?.findings || []
+    const maxRounds = run.maxRounds
+    const finalRound = run.round >= maxRounds
+    const stopRework = finalRound && verdict === 'needs_changes'
+    const followUp = ['passed', 'negotiated', 'changesSuggested', 'reviewUncertain'].includes(status)
+      ? reviewFollowUp(verdict, findings, run.negotiation) : null
+    if (finalRound && followUp) {
+      followUp.guidance.severityUncertain = '灏嗕弗閲嶅害寰呯‘璁ょ殑鏉＄洰鍗曠嫭鍚戠敤鎴锋姤鍛婏紝涓嶅啀杩斿伐銆?'
+    }
+    let nextAction = null
+    if (stopRework) {
+      nextAction = `已达最大复核轮次（maxRounds=${maxRounds}），这是最后一轮；请只向用户报告结论与未修复的问题（按 p0/p1/p2 分类），不要再委派 Codex。`
+    } else if (status === 'negotiated') {
+      nextAction = followUp.reworkCandidates.length
+        ? `${followUp.guidance.reworkCandidates} If delegating rework, pass round: ${run.round + 1}.`
+        : '娌℃湁鍙互鐩存帴杩斿伐鐨?p0/p1锛涗笉瑕佷粎鍥犲崗鍟嗗畬鎴愯€屽惎鍔ㄨ繑宸ャ€?'
+    } else if (status === 'changesSuggested') {
+      nextAction = '璇锋寜 followUp 鍖哄垎鏈崗鍟嗙殑 p0/p1銆佸缓璁拰寰呯‘璁ら」锛涗笉瑕佹妸鎵€鏈?findings 鐩存帴浣滀负杩斿伐浠诲姟涔︺€?'
+    } else if (status === 'reviewInvalidated') {
+      nextAction = '鍊欓€夊湪澶嶆牳鏈熼棿琚叾浠栧啓鍏ユ敼鍙橈紱閲嶆柊鎻愪氦鏂扮殑 Codex 浠诲姟浠ヨ幏寰楁柊鐨勫鏍搞€?'
+    }
+    run.result = {
+      outcome: status,
+      label: FINAL_LABELS[status] || status,
+      message: status === 'passed'
+        ? 'Codex 宸叉甯稿啓瀹?turn锛涚嫭绔?DSH GPT 澶嶆牳鏈彁鍑洪渶瑕佷慨鏀圭殑缂洪櫡銆?'
+        : status === 'changesSuggested'
+          ? (run.negotiation?.status === 'failed'
+              ? `Read-only negotiation failed: ${run.negotiation.error}; falling back to review findings without automatic rework.`
+              : 'Review returned needs_changes; findings were handed back without automatic rework.')
+          : status === 'negotiated'
+            ? 'Codex 宸插畬鎴愬彧璇诲崗鍟嗭紱涓讳唬鐞嗗喅瀹氭槸鍚﹀彟琛屽惎鍔ㄨ繑宸ャ€?'
+            : run.review?.summary || run.error?.message || FINAL_LABELS[status] || status,
+      codexCompleted: Boolean(run.codexCompleted),
+      verdict,
+      round: run.round,
+      maxRounds,
+      finalRound,
+      ...(stopRework ? { remainingBySeverity: groupBySeverity(findings) } : {}),
+      summary: run.review?.summary || null,
+      findings,
+      followUp,
+      tests: run.review?.tests || [],
+      limitations: run.review?.limitations || [],
+      changedFiles: run.changes?.files || [],
+      changedFilesTruncated: Boolean(run.changes?.filesTruncated),
+      unexpectedReviewChanges: run.review?.unexpectedChanges || [],
+      reviewStatus: run.review?.status || 'notStarted',
+      nextAction,
+    }
+    if (isFailureOutcome(status)) {
+      this.failureGates.arm({
+        sessionId: run._originAgent?.id || run.originSessionId,
+        runId: run.id,
+        status,
+        reason: run.result.message,
+      })
+    }
+    this.#clearAllTimers(run)
+    if (run._session) {
+      if (run._session.rpc.child.exitCode === null) {
+        if (status === 'cancelled' || status === 'timedOut' || status === 'lost') run._session.hardKill()
+        else void run._session.close(this.config.execution.interruptGraceMs).catch(() => {})
+      }
+    }
+    if (run._reviewScope?.agent) {
+      try { run._reviewScope.agent.cancel({ kind: 'user' }) } catch {}
+    }
+    void run._saveChain?.catch(() => {})
+    void this.#saveNow(run).then(() => this.#notify(run))
+    try { run._doneResolve?.() } catch {}
+  }
+
+  #notificationText(run) {
+    const result = run.result || {}
+    const lines = [
+      `[dsh-codex-loop ??????] ${run.id}`,
+      `???${run.title}`,
+      `?????${run.status} ? ${FINAL_LABELS[run.status] || run.status}`,
+      `Codex ?????? turn?${run.codexCompleted ? '?' : '?'}`,
+    ]
+    if (result.finalRound) {
+      lines.push(`⚠️ 已达最大复核轮次（maxRounds=${result.maxRounds}），停止返工。`)
+    } else {
+      lines.push(`round: ${run.round}`)
+    }
+    if (result.verdict) lines.push(`?????${result.verdict}`)
+    if (result.summary) lines.push(`???${result.summary}`)
+
+    const addFindings = (title, findings, isDisagreed = false) => {
+      if (!findings?.length) return
+      lines.push(`${title}${String.fromCharCode(0xFF1A)}`)
+      for (const entry of findings.slice(0, 12)) {
+        const finding = isDisagreed ? entry.finding : entry
+        const severity = `${finding.severity || '?'}${finding.severityUncertain ? ` / ${String.fromCharCode(0x4E25, 0x91CD, 0x5EA6, 0x5F85, 0x786E, 0x8BA4)}` : ''}`
+        const reason = isDisagreed ? `????${truncate(entry.reason, 500)}` : ''
+        lines.push(`- [${severity}] ${finding.path || '?'}${finding.line ? `:${finding.line}` : ''} ${truncate(String(finding.issue || finding.message || ''), 500)}${reason}`)
+      }
+      if (findings.length > 12) lines.push(`- ?? ${findings.length - 12} ???? codex_status ??`)
+    }
+
+    if (run.status === 'negotiated' && run.negotiation) {
+      lines.push(`???${run.negotiation.agreed.length} agreed, ${run.negotiation.disagreed.length} disagreed, ${run.negotiation.newFindings.length} new findings`)
+      addFindings('Codex ??', run.negotiation.agreed)
+      addFindings('Codex ???', run.negotiation.disagreed, true)
+      addFindings('Codex ???', run.negotiation.newFindings)
+      lines.push(`??????????? round: ${run.round + 1}`)
+    }
+    if (result.remainingBySeverity) {
+      const { p0, p1, p2, uncertain } = result.remainingBySeverity
+      addFindings('p0', p0)
+      addFindings('p1', p1)
+      addFindings('p2', p2)
+      addFindings(String.fromCharCode(0x4E25, 0x91CD, 0x5EA6, 0x5F85, 0x786E, 0x8BA4), uncertain)
+    }
+    if (result.nextAction && !result.finalRound) lines.push(`?????${result.nextAction}`)
+    lines.push(`?????${run.progress?.eventCount || 0}??? codex_status({ runId: "${run.id}" }) ????? codex_cancel ???`)
+    return lines.join('\n')
+  }
+
+  async #notify(run) {
+    if (this.shuttingDown) return
+    if (isFailureOutcome(run.status)) {
+      // Failure must not wake the paid DSH main agent. The durable run entry
+      // and failure gate remain available through codex_status.
+      run.notification = {
+        status: 'suppressedFailure',
+        at: now(),
+        reason: '澶辫触鎴栦腑鏂粓鎬佷笉鑷姩 follow-up锛涜閫氳繃 codex_status 鏌ョ湅锛屽苟鐢辩敤鎴峰喅瀹氫笅涓€姝ャ€',
+      }
+      this.#touch(run)
+      return
+    }
+    if (!this.config.notifyOnComplete) {
+      run.notification = { status: 'disabled', at: now() }
+      this.#touch(run)
+      return
+    }
+    const agent = run._originAgent
+    if (!agent) {
+      run.notification = { status: 'noOriginAgent', at: now() }
+      this.#touch(run)
+      return
+    }
+    try {
+      let text = this.#notificationText(run)
+      if (agent.status === 'disposed') throw new Error(' initiating Agent 宸查攢姣?')
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text }],
+      })
+      run.notification = { status: 'sent', at: now() }
+    } catch (error) {
+      run.notification = { status: 'failed', at: now(), error: errorText(error) }
+    }
+    this.#touch(run)
+  }
+
+  async status(runId, agent) {
+    await this.ready
+    const failureGate = this.failureGates.status(agent)
+    if (runId) {
+      const run = this.runs.get(runId)
+      if (!run) throw new Error(`鎵句笉鍒?runId: ${runId}`)
+      return { ...publicSnapshot(run), failureGate }
+    }
+    const all = [...this.runs.values()].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+    return {
+      active: all.filter(run => ACTIVE.has(run.status) && !run.finalized).map(run => ({
+        runId: run.id, title: run.title, repo: run.repo, status: run.status, phase: run.phase,
+        updatedAt: run.updatedAt, elapsedMs: Math.max(0, Date.now() - Date.parse(run.createdAt)),
+        lastActivity: run.progress?.lastActivity || null, eventCount: run.progress?.eventCount || 0,
+      })),
+      recent: all.slice(0, 20).map(run => ({
+        runId: run.id, title: run.title, repo: run.repo, status: run.status, phase: run.phase,
+        updatedAt: run.updatedAt, verdict: run.review?.verdict || null, summary: run.review?.summary || run.error?.message || null,
+      })),
+      stateDir: this.stateDir,
+      failureGate,
+    }
+  }
+
+  reviewTarget(runId) {
+    const run = this.runs.get(runId)
+    if (!run || run.finalized || run.status !== 'reviewing' || !run.review || !['reviewing', 'startingAgent'].includes(run.review.status)) return null
+    return { repo: run.repo, run }
+  }
+
+  async shutdown() {
+    await this.ready.catch(() => {})
+    this.shuttingDown = true
+    const active = this.#active()
+    for (const run of active) {
+      try { run._reviewScope?.agent?.cancel({ kind: 'user' }) } catch {}
+      run._session?.hardKill()
+      this.#finalize(run, 'lost', { error: '鎻掍欢閲嶈浇鎴栧叧闂紱杩愯鏈畬鎴愶紝涓嶇画璺戙€?' })
+    }
+    await Promise.allSettled(active.map(run => run._saveChain).filter(Boolean))
+  }
+}
+
+export function apply(ctx, rawConfig = {}) {
+  // Schemastery wraps volatile fields in refs, including defaults; unwrap both
+  // the loader input and the validated result so service reads stay plain.
+  const normalizeConfig = value => plainConfig(Config(plainConfig(value) || {}))
+  let config = normalizeConfig(rawConfig)
+  const service = new CodexLoopService(ctx, config)
+  const disposers = []
+  disposers.push(ctx.on('loader/volatile-update', () => {
+    config = normalizeConfig(rawConfig)
+    service.config = config
+  }))
+  disposers.push(ctx.tools.register({
+    name: 'codex_start',
+    description: '鍚姩鏈満 Codex app-server锛屽湪涓€涓凡鎻愪氦鐨勪粨搴撲腑鎵ц涓€鏉＄紪鐮佷换鍔″苟绔嬪嵆杩斿洖 runId銆傛彃浠朵粠鍗忚浜嬩欢鎸佺画璁板綍杩涘害锛汣odex turn 姝ｅ父缁撴潫鍚庤嚜鍔ㄥ惎鍔ㄤ竴娆＄嫭绔嬬殑 DSH GPT 鍙澶嶆牳锛屾寜閰嶇疆瀵?p0/p1 鍚姩鍙 Codex 鍗忓晢锛屽苟鎶婃渶缁堢粨璁?follow-up 鍥炲綋鍓?DSH 浼氳瘽銆備笉浼氳嚜鍔ㄨ繑宸ャ€佹彁浜ゆ垨鎺ㄩ€侊紱鍚屼粨鐨勬柊浠诲姟浼氬彇娑堟棫浠诲姟銆傞娆″疄鏂藉彲鐪佺暐 round锛涘娲捐繑宸ユ椂蹇呴』浼犱笂涓€杞殑 round + 1锛屽凡杈句笂闄愬垯涓嶈鍐嶅娲俱€',
+    parameters: params({
+      repo: { type: 'string', description: '瑕佷慨鏀圭殑浠撳簱缁濆璺緞锛堝凡鎺堟潈缁?Codex 鐨勬彁浜よ寖鍥达級銆?' },
+      task: { type: 'string', description: '鑷寘鍚殑缂栫爜浠诲姟涔︺€侰odex 鐪嬩笉鍒板綋鍓?DSH 浼氳瘽涓婁笅鏂囥€?' },
+      title: { type: 'string', description: '鍙€夌殑浜虹被鍙浠诲姟鏍囬銆?' },
+      model: { type: 'string', description: '鍙€?Codex 妯″瀷瑕嗙洊锛涚渷鐣ヤ娇鐢ㄦ彃浠堕厤缃?execution.model锛堥粯璁?gpt-5.6-sol锛夛紱閰嶇疆涓虹┖鏃舵部鐢ㄧ幇鏈?CODEX_HOME/config.toml銆?' },
+      effort: { type: 'string', description: '鍙€?Codex reasoning effort 瑕嗙洊锛涚渷鐣ユ部鐢?Codex 榛樿銆?' },
+      round: { type: 'integer', description: '鏈疆杩斿伐搴忓彿锛?=棣栨瀹炴柦锛屼笉璁″叆杞锛?=绗竴娆¤繑宸ワ紱浠ユ绫绘帹锛夈€傝揪鍒?review.maxRounds 鍚庢彃浠朵細鏍囪涓烘渶鍚庝竴杞€佽烦杩囧彧璇诲崗鍟嗗苟鎻愮ず涓嶅啀杩斿伐銆?' },
+    }, ['repo', 'task']),
+    output: textOutput,
+    async execute(args, exec) {
+      const snapshot = await service.start(args, exec?.agent)
+      return { content: `Codex 浠诲姟宸插垱寤哄苟杩斿洖锛屽紓姝ユ墽琛屼腑銆傚悗缁棤闇€缃戦〉锛氱敤 codex_status 鑾峰彇杩涘害锛岀粓鎬佷細鑷姩閫氱煡銆俓nrunId: ${snapshot.runId}\n${JSON.stringify(snapshot, null, 2)}` }
+    },
+  }))
+  disposers.push(ctx.tools.register({
+    name: 'codex_status',
+    description: '璇诲彇 dsh-codex-loop 鐨勫唴瀛樼姸鎬佸揩鐓э細涓嶄紶 runId 杩斿洖娲诲姩浠诲姟涓庢渶杩戠粓鎬侊紱浼?runId 杩斿洖 Codex 璁″垝銆佹渶杩戝伐鍏?鍛戒护/娑堟伅銆乼oken 鐢ㄩ噺銆佸彉鏇存枃浠舵竻鍗曘€佸鏍哥粨璁恒€佸彧璇诲崗鍟嗙粨鏋滃強閿欒銆備篃杩斿洖褰撳墠浼氳瘽鐨?failureGate锛涘け璐ュ畨鍏ㄩ椄鐢熸晥鏃朵负鍙锛屼笉浼氳嚜鍔ㄥ敜閱掍富浠ｇ悊銆傜姸鎬佹潵鑷?app-server 閫氱煡骞朵繚鐣欏湪鎻掍欢鐘舵€佺洰褰曘€',
+    parameters: params({
+      runId: { type: 'string', description: '鍙€夛紱鐪佺暐鏃跺垪鍑烘椿鍔ㄤ笌鏈€杩戜换鍔°€?' },
+    }),
+    output: textOutput,
+    async execute(args, exec) {
+      return { content: JSON.stringify(await service.status(args.runId, exec?.agent), null, 2) }
+    },
+  }))
+  disposers.push(ctx.tools.register({
+    name: 'codex_cancel',
+    description: '鏄惧紡鍙栨秷涓€涓椿鍔ㄧ殑 Codex/澶嶆牳浠诲姟锛氬悜 Codex 鍙戦€?turn/interrupt锛岃嫢姝ｅ湪澶嶆牳鍒欏彇娑?DSH 澶嶆牳 Agent锛涜嫢姝ｅ湪鍙鍗忓晢鍒欑粓姝㈠崗鍟嗚繘绋嬨€傜紪鐮佽繘绋嬬煭鏆傚闄愬悗浠嶆湭鏀舵暃浼氬己鍒剁粓姝€傚彇娑堜笉鏄洖婊氾細宸插啓鏂囦欢銆佸凡杩愯娴嬭瘯鍓綔鐢ㄥ拰宸蹭骇鐢熺粨璁轰笉浼氭仮澶嶃€備篃鍙敤浜庝汉宸ョ粨鏉熶竴涓秴鏃舵垨鏈夐棶棰樼殑浠诲姟銆',
+    parameters: params({
+      runId: { type: 'string', description: '瑕佸彇娑堢殑 runId銆?' },
+      reason: { type: 'string', description: '鍙€夊彇娑堝師鍥狅紝鍐欏叆鐘舵€佷笌閫氱煡銆?' },
+    }, ['runId']),
+    output: textOutput,
+    async execute(args) {
+      const run = await service.requestStop(args.runId, 'user', args.reason ? String(args.reason) : '用户显式取消')
+      return { content: `鍙栨秷璇锋眰宸插彂閫侊紱涓嶄唬琛ㄥ凡缁忓洖婊氥€俓n${JSON.stringify(run, null, 2)}` }
+    },
+  }))
+  for (const definition of makeReviewTools(service, () => service.config)) {
+    disposers.push(ctx.tools.register(definition))
+  }
+  // Monotonic gate: it runs after ordinary pre-execute policy and cannot be
+  // overridden by another listener. Only the originating agent's session is
+  // locked, and only while a failed Codex/review gate is present.
+  disposers.push(ctx.tools.guard(exec => service.failureGates.checkTool(exec?.agent, exec?.name)))
+  disposers.push(ctx.on('agent/inbox/inserted', payload => {
+    service.failureGates.onInboxInserted(payload?.agent, payload?.message)
+  }))
+  ctx.effect(() => async () => {
+    try { await service.shutdown() } catch {}
+    for (const dispose of disposers.reverse()) {
+      try { dispose() } catch {}
+    }
+  })
+}
+

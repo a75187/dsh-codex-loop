@@ -1,0 +1,18 @@
+{
+  "name": "dsh-codex-loop",
+  "version": "0.1.0",
+  "description": "Local Codex orchestration with autonomous DSH GPT review.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "scripts": { "test": "node --test --test-isolation=none test/*.test.js" },
+  "files": ["lib", "cordis.patch.yml", "locale", "README.md"],
+  "engines": { "node": ">=22" },
+  "dependencies": { "@deepseek-ai/schemastery": "3.20.1" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

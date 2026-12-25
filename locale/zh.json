@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex 自动闭环",
+    "description": "调用本机 Codex app-server 执行编码任务，持续汇总进度和状态；Codex 正常写完后自动交由当前 DSH 配置的 GPT 模型做一次只读复核，并把结论回传到会话。提供 codex_start、codex_status、codex_cancel、codex_review_* 工具。取消或超时只会打断该任务的 Codex 进程或复核会话，不回滚已写入文件；默认不自动返工。"
+  }
+}
