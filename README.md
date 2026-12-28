@@ -4,7 +4,7 @@
 
 ## 工具
 
-- `codex_start({ repo, task, title?, model?, effort?, round? })`：在已提交的仓库启动 `codex app-server`（stdio/turn），立即返回 `runId`；不等待编码结束。`round` 是非负整数，省略或无效时按 `0`（首次实施）处理；返工时主代理传入上一次的 `round + 1`。
+- `codex_start({ repo, task, title?, model?, effort?, reworkOf?, newTask?, replace?, round? })`: starts Codex and returns `runId`. `reworkOf` selects a completed parent run; the plugin computes the next round and inherits `rootRunId` and the parent `maxRounds`. Without `reworkOf`, a repository with any history requires `newTask: true`. Same-repository active runs are rejected by default; replacement requires strict `replace: true`, and a new root replacement also requires `newTask: true`. `round` is a legacy migration assertion only; omit it.
 - `codex_status({ runId? })`：无 `runId` 时列出活动与最近任务；有 `runId` 时返回 Codex 事件摘要、最近命令/文件变更、候选变更、复核结论及只读协商结果。
 - `codex_cancel({ runId, reason? })`：取消活动任务。Codex 正在执行时发送 `turn/interrupt`，宽限后仍不退出才终止该次 app-server 进程树；复核阶段取消独立的 DSH 复核 Agent；协商阶段终止只读 Codex 进程。
 
@@ -60,15 +60,15 @@
 
 `reasoningEffort` 留空表示沿用所选路线默认值；当前 `hy/gpt-5.5` 不宣传支持 `high`，传不支持的值会得到 `reviewFailed`。`testCommands` 默认是空数组，插件不会猜构建命令；只有显式配置的命令能以 `shell: false` 方式在候选仓库运行。`allowedSideEffectPaths` 中列出的构建目录不进入源码指纹，因此这些目录内的测试副作用不会作废复核；其他源码变化会令复核作废。
 
-`review.maxRounds` 可在 DSH「设置 → 插件配置」页直接修改，无需编辑 `cordis.patch.yml`；`cordis.patch.yml` 仅作为初始/覆盖值入口。默认为 `3`，不计首次实施。默认情况下，`round: 3` 是最后一次返工，仍会正常复核，但如果被打回则不再协商，也不再委派下一轮。 每次 run 在启动时快照该上限；运行中修改只影响后续 run。
+`review.maxRounds` is a positive integer snapshot for each new root lineage. A root has `round=0`; a rework child has `round=parent.round+1` and inherits the parent snapshot. A run with `round == maxRounds` is still created and fully reviewed, but a parent at the cap cannot create another child.
 
 `execution.model` 可在 DSH「设置 → 插件配置」页直接修改，无需编辑 `cordis.patch.yml`；`cordis.patch.yml` 仅作为初始/覆盖值入口。默认是 `gpt-5.6-sol`，每次编码用的模型可由 `codex_start.model` 覆盖。`review.negotiation.model` 留空时使用 `execution.model`，不跟随单次编码的覆盖值；两者都留空时使用 Codex 自己的配置。DSH GPT 复核模型由 `review.provider`、`review.model` 和 `review.reasoningEffort` 单独控制。
 
-状态以 JSON 保存在 `stateDir`（默认 `~/.dsh/codex-loop/state`），进程内只保留活动任务和最近结果。插件重载/DSH 重启会把活动任务标为 `lost`，不自动续跑。
+State is persisted as JSON under `stateDir` (default `~/.dsh/codex-loop/state`) with version 2 lineage fields. Reloaded active records become `lost` and are not resumed; lineage and max-round snapshots remain enforceable.
 
 ## 插件页设置
 
-在 DSH「设置 → 插件 → dsh-codex-loop 插件详情页」的设置卡片中，可以直接编辑并保存 `execution.model` 与 `review.maxRounds`，保存后即时生效。`execution.model` 留空时沿用现有 `CODEX_HOME/config.toml`；`review.maxRounds` 只能是正整数，默认值为 `3`，首次实施 `round=0` 不计入。达到上限的最后一轮后，插件只报告结论和未修复问题，不再自动协商或委派 Codex。
+The plugin settings page can edit `execution.model` and `review.maxRounds`; changing the setting affects new roots only, not existing rework chains.
 
 ## 失败安全闸
 
@@ -94,9 +94,9 @@
 
 ### 只读协商与返工
 
-结果记录 `round`、`maxRounds` 和 `finalRound`。`round >= review.maxRounds` 时仍照常复核，`finalRound` 为 `true`，通知会提示已达上限。若结论是 `needs_changes`，插件跳过只读协商，以 `changesSuggested` 结束；`result.remainingBySeverity` 与通知按 `p0`、`p1`、`p2` 和严重度待确认分组。主代理只向用户报告结论和未修复问题，不再调用 `codex_start` 返工。如果复核通过，按正常通过处理。轮次由主代理传入，插件不会跨任务自动计数。
+Results expose `round`, `maxRounds`, and `finalRound`. The final round is reviewed normally; only read-only negotiation and further rework are suppressed when the cap is reached.
 
-当 `round < review.maxRounds`、结论为 `needs_changes`、有 `p0` / `p1` 条目且 `review.negotiation.enabled` 为 `true`，插件在原仓库启动一轮独立、`read-only` 的 Codex turn。它接收原任务、受 `review.maxDiffChars` 限制的 diff 和带 `f1`、`f2`… 引用的复核意见；意见仅供独立判断，不是修改指令。最多发送 `review.negotiation.maxFindings` 条，先 `p0` 后 `p1`，同级保持复核顺序；设为 `0` 则不协商。`p2` 不送去协商。
+When `round < maxRounds`, `needs_changes` may run the configured read-only negotiation. Negotiation is advisory and never starts rework automatically.
 
 协商要求用 `json` 代码块返回如下结构（插件也接受裸 JSON）。每个发送的 ref 必须且只能出现在 `agreed` 或 `disagreed` 之一，并带理由；没有条目的类别用空数组。新发现须提供 `p0` / `p1` / `p2`、相对路径、行号和问题描述。
 
